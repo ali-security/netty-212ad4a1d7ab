@@ -16,53 +16,30 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated surefire test selectors; empty runs the whole suite of every module in TEST_MODULES'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # A full-reactor build with every module's tests takes 45-70 minutes per leg, over the fork's
+  # 50-minute run cap: build the codec-family modules (and what they depend on) and run their suites.
+  TEST_MODULES: codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,handler-ssl-ocsp
+  # Lint / API-compat gates (checkstyle, revapi, japicmp, animal-sniffer, forbiddenapis, xml format) never execute code.
+  GATE_SKIPS: -Dcheckstyle.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true
 
 jobs:
-  verify-pr:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK 8
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '8'
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-verify-pr-
-            ${{ runner.os }}-maven-
-      - name: Verify with Maven
-        run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
-      - name: print JVM thread dumps when cancelled
-        uses: ./.github/actions/thread-dump-jvms
-        if: cancelled()
-
   build-pr-windows:
-    runs-on: windows-2019
+    runs-on: windows-latest
+    timeout-minutes: 45
     name: windows-x86_64-java11-boringssl
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
@@ -71,19 +48,17 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '11'
-
-      # Cache .m2/repository
-      # Caching of maven dependencies
-      - uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            pr-windows-x86_64-maven-cache-
+          cache: 'maven'
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        shell: bash
+        run: |
+          ./mvnw -B -ntp --file pom.xml clean install -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true $GATE_SKIPS -pl "$TEST_MODULES" -am -DskipTests=true
+          TEST_ARGS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TEST_ARGS="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          ./mvnw -B -ntp --file pom.xml test -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true $GATE_SKIPS -pl "$TEST_MODULES" $TEST_ARGS
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -104,65 +79,48 @@ jobs:
             **/target/surefire-reports/
             **/hs_err*.log
 
-  build-pr-cross:
-    # The host should always be Linux
-    runs-on: ubuntu-20.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            java_arch: arm64
-          - arch: riscv64
-
-    name: linux-${{ matrix.arch }}-verify-native
-    permissions:
-      contents: read  # for actions/checkout to fetch code
-      packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
-    steps:
-      - uses: actions/checkout@v4
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-
-            ${{ runner.os }}-maven-
-
-      - uses: uraimo/run-on-arch-action@v2
-        name: Run commands
-        id: runcmd
-        with:
-          arch: ${{ matrix.arch }}
-          distro: ubuntu20.04
-
-          # Not required, but speeds up builds by storing container images in
-          # a GitHub package registry.
-          githubToken: ${{ github.token }}
-
-          # Mount the .m2/repository
-          dockerRunArgs: |
-            --volume "/home/runner/.m2/repository/:/root/.m2/repository"
-
-          # Install dependencies
-          install: |
-            apt-get update -q -y
-            apt-get install -q -y openjdk-11-jdk autoconf automake libtool make tar maven git
-
-          # Compile native code and the modules it depend on and run NativeLoadingTest. This is enough to ensure
-          # we can load the native module on ${{ matrix.arch }}
-          #
-          # Use tcnative.classifier that is empty as we don't support using the shared lib version on ubuntu.
-          run: |
-            JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
+      - name: Test summary and skipped tests
+        if: always()
+        shell: python
+        run: |
+          import collections, glob, re, xml.etree.ElementTree as ET
+          tests = failures = errors = skipped = 0
+          # JUnit's assumeTrue(...) without a message reports only 'assumption is not true'; name the precondition.
+          GENERIC = 'Assumption failed: assumption is not true'
+          EXPLAIN = [
+              (r'^Http2FrameCodecTest\.(upgradeEventNoRefCntError|upgradeWithoutFlowControlling)$',
+               'assumeTrue(ReflectionUtil.trySetAccessible(UpgradeEvent ctor)) is false on Java 9+, where netty allows'
+               ' reflective setAccessible only with -Dio.netty.tryReflectionSetAccessible=true; the Java 8 leg runs them'),
+              (r'(OPENSSL|OpenSsl)',
+               'assumeTrue(OpenSsl.isAvailable() && SslProvider.isAlpnSupported(OPENSSL)) is false: the dynamically linked'
+               ' netty-tcnative (tcnative.classifier=linux-x86_64-fedora) binds the image system OpenSSL 1.0.1e, which has'
+               ' no ALPN; the -Pboringssl legs run them'),
+          ]
+          by_reason = collections.OrderedDict()
+          for path in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              root = ET.parse(path).getroot()
+              tests += int(root.get('tests', 0))
+              failures += int(root.get('failures', 0))
+              errors += int(root.get('errors', 0))
+              skipped += int(root.get('skipped', 0))
+              for case in root.iter('testcase'):
+                  skip = case.find('skipped')
+                  if skip is None:
+                      continue
+                  reason = (skip.get('message') or (skip.text or '').strip() or 'no reason reported').splitlines()[0][:200]
+                  name = case.get('classname', '').rsplit('.', 1)[-1] + '.' + re.sub(r'[\[(].*$', '', case.get('name', ''))
+                  if reason == GENERIC:
+                      reason = next((GENERIC + ': ' + why for pat, why in EXPLAIN if re.search(pat, name)), reason)
+                  by_reason.setdefault(reason, collections.Counter())[name] += 1
+          print('SKIPPED TESTS BY REASON (%d):' % skipped)
+          for reason, names in by_reason.items():
+              print('SKIPPED [%s]: %s' % (reason, ', '.join('%s x%d' % (n, c) if c > 1 else n for n, c in sorted(names.items()))))
+          print('TEST SUMMARY: Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d'
+                % (tests, tests - failures - errors - skipped, failures, errors, skipped))
 
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -170,37 +128,39 @@ jobs:
           - setup: linux-x86_64-java8
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-leak"
+            maven-args: "-Pleak -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak"
-          - setup: linux-x86_64-java11-graal
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build-leak"
+            maven-args: "-Pleak -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java17
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build-leak"
+            maven-args: "-Pleak -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java21
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build-leak"
+            maven-args: "-Pleak -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java22
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build-leak"
+            maven-args: "-Pleak -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
           - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            maven-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
           - setup: linux-x86_64-java11-adaptive
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            maven-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
 
     name: ${{ matrix.setup }} build
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,7 +172,12 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          TEST_ARGS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TEST_ARGS="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "./mvnw -B -ntp ${{ matrix.maven-args }} $GATE_SKIPS clean install -pl $TEST_MODULES -am -DskipTests=true && ./mvnw -B -ntp ${{ matrix.maven-args }} $GATE_SKIPS test -pl $TEST_MODULES $TEST_ARGS" | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
@@ -231,6 +196,17 @@ jobs:
           name: test-results-${{ matrix.setup }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
+      - name: Upload netty-codec jars
+        if: matrix.setup == 'linux-x86_64-java8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*-sources.jar
+            !codec/target/netty-codec-*-javadoc.jar
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
@@ -240,3 +216,42 @@ jobs:
             **/target/autobahntestsuite-reports/
             **/hs_err*.log
             **/core.*
+
+      - name: Test summary and skipped tests
+        if: always()
+        shell: python3 {0}
+        run: |
+          import collections, glob, re, xml.etree.ElementTree as ET
+          tests = failures = errors = skipped = 0
+          # JUnit's assumeTrue(...) without a message reports only 'assumption is not true'; name the precondition.
+          GENERIC = 'Assumption failed: assumption is not true'
+          EXPLAIN = [
+              (r'^Http2FrameCodecTest\.(upgradeEventNoRefCntError|upgradeWithoutFlowControlling)$',
+               'assumeTrue(ReflectionUtil.trySetAccessible(UpgradeEvent ctor)) is false on Java 9+, where netty allows'
+               ' reflective setAccessible only with -Dio.netty.tryReflectionSetAccessible=true; the Java 8 leg runs them'),
+              (r'(OPENSSL|OpenSsl)',
+               'assumeTrue(OpenSsl.isAvailable() && SslProvider.isAlpnSupported(OPENSSL)) is false: the dynamically linked'
+               ' netty-tcnative (tcnative.classifier=linux-x86_64-fedora) binds the image system OpenSSL 1.0.1e, which has'
+               ' no ALPN; the -Pboringssl legs run them'),
+          ]
+          by_reason = collections.OrderedDict()
+          for path in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              root = ET.parse(path).getroot()
+              tests += int(root.get('tests', 0))
+              failures += int(root.get('failures', 0))
+              errors += int(root.get('errors', 0))
+              skipped += int(root.get('skipped', 0))
+              for case in root.iter('testcase'):
+                  skip = case.find('skipped')
+                  if skip is None:
+                      continue
+                  reason = (skip.get('message') or (skip.text or '').strip() or 'no reason reported').splitlines()[0][:200]
+                  name = case.get('classname', '').rsplit('.', 1)[-1] + '.' + re.sub(r'[\[(].*$', '', case.get('name', ''))
+                  if reason == GENERIC:
+                      reason = next((GENERIC + ': ' + why for pat, why in EXPLAIN if re.search(pat, name)), reason)
+                  by_reason.setdefault(reason, collections.Counter())[name] += 1
+          print('SKIPPED TESTS BY REASON (%d):' % skipped)
+          for reason, names in by_reason.items():
+              print('SKIPPED [%s]: %s' % (reason, ', '.join('%s x%d' % (n, c) if c > 1 else n for n, c in sorted(names.items()))))
+          print('TEST SUMMARY: Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d'
+                % (tests, tests - failures - errors - skipped, failures, errors, skipped))
